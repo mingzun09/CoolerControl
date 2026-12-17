@@ -18,14 +18,14 @@ plugins {
 
 android {
     namespace = "com.cooler.control"
-    compileSdk = 37
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.cooler.control"
         minSdk = 29
         targetSdk = 36
-        versionCode = 26
-        versionName = "0.26.0"
+        versionCode = 27
+        versionName = "0.27.0"
     }
 
     signingConfigs {
@@ -75,17 +75,17 @@ kotlin {
 dependencies {
     // 仅编译期可见，运行时的 Xposed 类由 LSPosed 提供
     compileOnly(project(":xposed-stub"))
+
+    // 纯原生 Jetpack Compose + 自研 ColorOS 17 流体设计组件库（无 Miuix 依赖）
     implementation("org.jetbrains.compose.runtime:runtime:1.10.3")
     implementation("org.jetbrains.compose.foundation:foundation:1.10.3")
+    implementation("org.jetbrains.compose.animation:animation:1.10.3")
     implementation("org.jetbrains.compose.ui:ui:1.10.3")
 
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.4")
     implementation("androidx.core:core-ktx:1.17.0")
-
-    implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.0")
-    implementation("top.yukonga.miuix.kmp:miuix-preference:0.9.0")
 
     testImplementation("junit:junit:4.13.2")
 }

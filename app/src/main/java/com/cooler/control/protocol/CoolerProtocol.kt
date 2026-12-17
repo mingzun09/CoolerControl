@@ -36,7 +36,15 @@ object CoolerProtocol {
     private const val HEAD_2 = 0xBA.toByte()
     private const val TAIL = 0xEF.toByte()
 
-    data class Tlv(val type: Int, val value: ByteArray)
+    data class Tlv(val type: Int, val value: ByteArray) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is Tlv) return false
+            return type == other.type && value.contentEquals(other.value)
+        }
+
+        override fun hashCode(): Int = 31 * type + value.contentHashCode()
+    }
 
     data class Frame(
         /** 1 = 命令，0 = 响应 */
@@ -53,6 +61,7 @@ object CoolerProtocol {
     /** 组帧 */
     fun encode(op: Int, payload: ByteArray = ByteArray(0), seq: Int = 0): ByteArray {
         val len = payload.size + 1
+        require(len in 1..0xFFFF) { "Frame payload too large: ${payload.size}" }
         val out = ByteArray(8 + payload.size + 1)
         out[0] = HEAD_0
         out[1] = HEAD_1
@@ -82,8 +91,10 @@ object CoolerProtocol {
         encode(OP_SET_CONFIG, encodeTlvs(items), seq)
 
     fun encodeTlv(type: Int, value: ByteArray): ByteArray {
+        val tlvLen = 2 + value.size
+        require(tlvLen in 2..0xFF) { "TLV value too large: ${value.size}" }
         val out = ByteArray(3 + value.size)
-        out[0] = (2 + value.size).toByte()
+        out[0] = tlvLen.toByte()
         out[1] = ((type shr 8) and 0xFF).toByte()
         out[2] = (type and 0xFF).toByte()
         value.copyInto(out, 3)
@@ -94,51 +105,84 @@ object CoolerProtocol {
         val parts = items.map { encodeTlv(it.type, it.value) }
         val out = ByteArray(parts.sumOf { it.size })
         var p = 0
-        for (part in parts) { part.copyInto(out, p); p += part.size }
+        for (part in parts) {
+            part.copyInto(out, p)
+            p += part.size
+        }
         return out
     }
 
+    private data class DecodedFrame(val frame: Frame, val nextOffset: Int)
+
     /**
-     * 解析一帧。传入字节里可能包含多帧（设备会连发），这里只取第一帧。
+     * 解析一帧。传入字节里可能包含多帧（设备会连发），这里只取第一合法帧。
+     * 校验帧头 `FE DC BA`、长度边界以及帧尾 `EF`。
      */
     fun decode(raw: ByteArray, offset: Int = 0): Frame? {
-        val start = findHeader(raw, offset) ?: return null
-        if (start + 8 > raw.size) return null
+        var cursor = offset.coerceAtLeast(0)
+        while (cursor < raw.size) {
+            val start = findHeader(raw, cursor) ?: return null
+            val decoded = decodeAt(raw, start)
+            if (decoded != null) return decoded.frame
+            cursor = start + 1
+        }
+        return null
+    }
+
+    /** 拆分一个字节流里的所有完整帧；遇到伪帧头或坏帧时自动向后重新同步。 */
+    fun decodeAll(raw: ByteArray): List<Frame> {
+        val out = ArrayList<Frame>()
+        var offset = 0
+        while (offset < raw.size) {
+            val start = findHeader(raw, offset) ?: break
+            val decoded = decodeAt(raw, start)
+            if (decoded != null) {
+                out.add(decoded.frame)
+                offset = decoded.nextOffset
+            } else {
+                offset = start + 1
+            }
+        }
+        return out
+    }
+
+    private fun decodeAt(raw: ByteArray, start: Int): DecodedFrame? {
+        if (start + 9 > raw.size) return null
         val flags = raw[start + 3].toInt() and 0xFF
         val op = raw[start + 4].toInt() and 0xFF
         val len = ((raw[start + 5].toInt() and 0xFF) shl 8) or (raw[start + 6].toInt() and 0xFF)
         if (len < 1) return null
-        // 帧头 3 + flags 1 + opcode 1 + len 2 = 7，body 从这里开始；EF 不计数
+        // 帧头 3 + flags 1 + opcode 1 + len 2 = 7，body 从这里开始；末尾还必须有 1 字节 EF
         val bodyStart = start + 7
         val bodyEnd = bodyStart + len
-        if (bodyEnd > raw.size) return null
+        if (bodyEnd >= raw.size) return null
+        if (raw[bodyEnd] != TAIL) return null
         val body = raw.copyOfRange(bodyStart, bodyEnd)
         // 0x81 是设备主动上报（bit7 也为 1），不能只按 bit7 判定
         val isCommand = (flags and 0x80) != 0 && op != OP_NOTIFY_CONFIG
-        return if (op == OP_GET_CONFIG || op == OP_SET_CONFIG) {
+        val frame = if (op == OP_GET_CONFIG || op == OP_SET_CONFIG) {
             if (body.size < 2) return null
-            Frame(isCommand, op, body[0].toInt() and 0xFF, body[1].toInt() and 0xFF, parseTlvs(body, 2))
+            Frame(
+                isCommand = isCommand,
+                op = op,
+                status = body[0].toInt() and 0xFF,
+                seq = body[1].toInt() and 0xFF,
+                tlvs = parseTlvs(body, 2),
+            )
         } else {
-            Frame(isCommand, op, 0, body[0].toInt() and 0xFF, parseTlvs(body, 1))
+            Frame(
+                isCommand = isCommand,
+                op = op,
+                status = 0,
+                seq = body[0].toInt() and 0xFF,
+                tlvs = parseTlvs(body, 1),
+            )
         }
-    }
-
-    /** 拆分一个字节流里的所有完整帧 */
-    fun decodeAll(raw: ByteArray): List<Frame> {
-        val out = ArrayList<Frame>()
-        var offset = 0
-        while (true) {
-            val start = findHeader(raw, offset) ?: break
-            val frame = decode(raw, start) ?: break
-            out.add(frame)
-            val len = ((raw[start + 5].toInt() and 0xFF) shl 8) or (raw[start + 6].toInt() and 0xFF)
-            offset = start + 7 + len + 1
-        }
-        return out
+        return DecodedFrame(frame, bodyEnd + 1)
     }
 
     private fun findHeader(raw: ByteArray, from: Int): Int? {
-        var i = from
+        var i = from.coerceAtLeast(0)
         while (i + 3 <= raw.size) {
             if (raw[i] == HEAD_0 && raw[i + 1] == HEAD_1 && raw[i + 2] == HEAD_2) return i
             i++
@@ -148,7 +192,7 @@ object CoolerProtocol {
 
     fun parseTlvs(body: ByteArray, from: Int): List<Tlv> {
         val out = ArrayList<Tlv>()
-        var i = from
+        var i = from.coerceAtLeast(0)
         while (i + 3 <= body.size) {
             val len = body[i].toInt() and 0xFF
             if (len < 2 || i + 1 + len > body.size) break
@@ -176,7 +220,8 @@ object CoolerProtocol {
     fun lightModeOf(value: ByteArray?): Int? = value?.takeIf { it.isNotEmpty() }?.let { it[0].toInt() and 0xFF }
 
     fun lightColorOf(value: ByteArray?): Int? =
-        value?.takeIf { it.size >= 2 }?.let { it[1].toInt() and 0xFF } ?: value?.takeIf { it.size == 1 }?.let { 0 }
+        value?.takeIf { it.size >= 2 }?.let { it[1].toInt() and 0xFF }
+            ?: value?.takeIf { it.size == 1 }?.let { 0 }
 
     fun modeValue(mode: Int) = byteArrayOf(mode.toByte())
 

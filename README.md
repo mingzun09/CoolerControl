@@ -80,7 +80,7 @@ keyPassword=***
 
 ## 构建
 
-需要 JDK 21 与 Android SDK（platform 37、build-tools 36.0.0）。
+需要 JDK 21 与 Android SDK（platform 36、build-tools 36.0.0）。
 
 ```bash
 echo "sdk.dir=/path/to/Android/Sdk" > local.properties
@@ -91,8 +91,8 @@ echo "sdk.dir=/path/to/Android/Sdk" > local.properties
 |---|---|
 | Gradle / AGP | 8.14.8 / 8.13.2 |
 | Kotlin / Compose | 2.4.21 / JetBrains Compose 1.10.3 |
-| UI 库 | [Miuix](https://github.com/compose-miuix-ui/miuix) 0.9.0 |
-| compileSdk / targetSdk / minSdk | 37 / 36 / 29 |
+| UI 库 | 自研 ColorOS 17 流体设计组件库（纯 Jetpack Compose） |
+| compileSdk / targetSdk / minSdk | 36 / 36 / 29 |
 
 ## 工程结构
 
@@ -101,10 +101,10 @@ app/src/main/java/com/cooler/control/
 ├── protocol/  帧编解码、TLV、属性与枚举（纯 Kotlin，有单测）
 ├── ble/       GATT 客户端、状态流、自动连接、轮询
 ├── service/   前台服务 + 通知栏温度
-├── ui/        主界面 / 灯效 / 定时 / 设备信息 / 权限
-│   ├── FanMotor.kt           风扇与灯盘绘制（运动、残影、发光环）
-│   ├── CoolerIllustration.kt 三层 Z 轴叠加与开口抠图
-│   └── LightEffect.kt        灯效取色（预览与风扇共用）
+├── ui/        ColorOS 17 流体设计 UI 与组件体系
+│   ├── design/      主题色板、光感描边、柔性动效、图标与基础组件（含浮岛导航、流体滑块）
+│   ├── components/  硬件舞台、惯性风扇、统一灯效引擎、数字滚轮与流体云弹窗
+│   └── screens/     主界面 / 灯效 / 定时 / 设备与系统 / 权限
 ├── CoolerApp.kt
 ├── CoolerViewModel.kt
 └── MainActivity.kt

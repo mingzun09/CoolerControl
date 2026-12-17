@@ -10,6 +10,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -20,6 +21,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.cooler.control.protocol.CoolerMode
@@ -29,17 +31,20 @@ import com.cooler.control.protocol.LightMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.util.ArrayDeque
 
 /**
- * 背夹 BLE 客户端：扫描、连接、读写配置、解析上报。
- * 设备不需要配对，直接连接即可。
+ * 背夹 BLE 客户端：扫描、连接、串行化读写队列、状态解析与安全重连。
  *
- * 扫描注意：Android 同一时刻只允许一个有效扫描，重复 startScan 会回调
- * SCAN_FAILED_ALREADY_STARTED（错误码 1），所以这里用 running 标志串行化。
+ * 线程模型：
+ * - 所有内部可变状态（gatt、特征句柄、写队列、重连计数、扫描标志）均严格串行在主线程 Looper 上操作；
+ * - Binder 回调（BluetoothGattCallback / ScanCallback）一律先拷贝载荷再投递回 mainHandler，
+ *   并通过 `g === gatt` 校验杜绝陈旧 GATT 回调误杀新连接。
  */
 class CoolerBleClient(private val context: Context) {
 
-    private val handler = Handler(Looper.getMainLooper())
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val adapter: BluetoothAdapter? =
         (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
@@ -53,15 +58,24 @@ class CoolerBleClient(private val context: Context) {
     private var seq = 0
     private var wantConnection = false
     private var reconnectAttempts = 0
+    private var discoveryRetries = 0
+    private var scanAlreadyStartedRetries = 0
     private var lastAddress: String? = null
 
     private var scanning = false
     private var fallbackScheduled = false
 
-    /** 搜到设备就自动连一次；用户手动断开后置 false */
+    /** 搜到设备就自动连一次；用户手动断开或仅浏览扫描时置 false */
     private var autoConnectArmed = false
 
-    private val prefs = context.getSharedPreferences("cooler", Context.MODE_PRIVATE)
+    /** CCCD 启用完成后才放行队列写，避免首包触发 201 BUSY */
+    private var notificationsReady = false
+    private var writeInFlight = false
+    private val writeQueue = ArrayDeque<PendingWrite>()
+
+    private data class PendingWrite(val frame: ByteArray, var retriesLeft: Int = MAX_WRITE_RETRIES)
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val lastKnownAddress: String?
         get() = prefs.getString(KEY_LAST_ADDRESS, null)
@@ -73,144 +87,305 @@ class CoolerBleClient(private val context: Context) {
         .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
         .build()
 
+    // ---- 独立 Runnable，杜绝 removeCallbacksAndMessages(null) 误杀无关任务 ----
+
+    private val scanFallbackRunnable = Runnable {
+        if (scanning && _state.value.foundDevices.none { !it.isKnown } && !fallbackScheduled) {
+            fallbackScheduled = true
+            stopBleScannerOnly()
+            _state.update { it.copy(connection = ConnectionState.SCANNING) }
+            startScanInternal(null)
+            mainHandler.removeCallbacks(scanTimeoutRunnable)
+            mainHandler.postDelayed(scanTimeoutRunnable, FALLBACK_SCAN_DURATION_MS)
+        }
+    }
+
+    private val scanTimeoutRunnable = Runnable {
+        if (scanning) stopScanInternal(updateToIdle = true)
+    }
+
+    private val scanRetryRunnable = Runnable {
+        if (_state.value.connection == ConnectionState.SCANNING) {
+            startScanInternal(
+                if (fallbackScheduled) null
+                else listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(CoolerProtocol.SERVICE_UUID)).build()),
+            )
+        }
+    }
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (_state.value.connection == ConnectionState.CONNECTED && gatt != null) {
+                requestConfigOnMain()
+                mainHandler.postDelayed(this, POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    private val reconnectRunnable = Runnable {
+        val address = lastAddress
+        if (wantConnection && address != null) {
+            connectOnMain(address, autoReconnect = true, resetAttempts = false)
+        }
+    }
+
+    private val notifyReadyFallbackRunnable = Runnable {
+        if (!notificationsReady && gatt != null && writeChar != null) {
+            Log.w(TAG, "CCCD callback timed out, proceeding with config fetch")
+            onNotificationsReady()
+        }
+    }
+
+    private val writeWatchdogRunnable = Runnable {
+        if (writeInFlight) {
+            writeInFlight = false
+            drainWriteQueue()
+        }
+    }
+
     private val scanCallback = object : ScanCallback() {
 
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val record = result.scanRecord
-            val name = record?.deviceName ?: result.device.name
+            val deviceName = runCatching { record?.deviceName ?: result.device.name }.getOrNull()
             val hasService = record?.serviceUuids?.any { it.uuid == CoolerProtocol.SERVICE_UUID } == true
-            if (!isCoolerName(name) && !hasService) return
-            val label = if (isCoolerName(name)) name!! else "小米背夹"
-            Log.d(TAG, "found ${result.device.address} name=$name rssi=${result.rssi} svc=$hasService")
-            val found = FoundDevice(label, result.device.address, result.rssi)
-            val list = _state.value.foundDevices.filterNot { it.address == found.address } + found
-            if (list.size != _state.value.foundDevices.size ||
-                _state.value.foundDevices.none { it.address == found.address }
-            ) {
-                _state.value = _state.value.copy(foundDevices = list, error = null)
-            }
-            if (autoConnectArmed && _state.value.connection != ConnectionState.CONNECTED) {
-                autoConnectArmed = false
-                Log.d(TAG, "auto connect to ${found.address}")
-                connect(found.address)
+            val address = result.device.address
+            val rssi = result.rssi
+            runOnMain {
+                handleScanResult(deviceName, hasService, address, rssi)
             }
         }
 
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
-            results.forEach { onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, it) }
+            val snapshot = results.map { r ->
+                val record = r.scanRecord
+                val name = runCatching { record?.deviceName ?: r.device.name }.getOrNull()
+                val hasSvc = record?.serviceUuids?.any { it.uuid == CoolerProtocol.SERVICE_UUID } == true
+                Triple(name, hasSvc, r.device.address to r.rssi)
+            }
+            runOnMain {
+                snapshot.forEach { (name, hasSvc, addrRssi) ->
+                    handleScanResult(name, hasSvc, addrRssi.first, addrRssi.second)
+                }
+            }
         }
 
         override fun onScanFailed(errorCode: Int) {
-            Log.w(TAG, "onScanFailed code=$errorCode")
-            // 错误码 1 = ALREADY_STARTED：系统里还有一次扫描在跑，稍后重试而不是放弃
-            if (errorCode == SCAN_FAILED_ALREADY_STARTED) {
-                handler.postDelayed({
-                    if (_state.value.connection == ConnectionState.SCANNING) startScan()
-                }, 1200)
-                return
+            runOnMain {
+                Log.w(TAG, "onScanFailed code=$errorCode retries=$scanAlreadyStartedRetries")
+                if (errorCode == SCAN_FAILED_ALREADY_STARTED && scanAlreadyStartedRetries < MAX_SCAN_RETRIES) {
+                    scanAlreadyStartedRetries++
+                    scanning = false
+                    mainHandler.removeCallbacks(scanRetryRunnable)
+                    mainHandler.postDelayed(scanRetryRunnable, 1200L * scanAlreadyStartedRetries)
+                    return@runOnMain
+                }
+                stopScanInternal(updateToIdle = false)
+                _state.update {
+                    it.copy(
+                        connection = ConnectionState.FAILED,
+                        error = scanErrorMessage(errorCode),
+                    )
+                }
             }
-            scanning = false
-            _state.value = _state.value.copy(
-                connection = ConnectionState.FAILED,
-                error = scanErrorMessage(errorCode),
+        }
+    }
+
+    private fun handleScanResult(name: String?, hasService: Boolean, address: String, rssi: Int) {
+        if (!isCoolerName(name) && !hasService) return
+        val label = if (isCoolerName(name)) name!!.trim() else "小米冰封散热背夹"
+        Log.d(TAG, "found $address name=$name rssi=$rssi svc=$hasService")
+        val found = FoundDevice(label, address, rssi, isKnown = false)
+        _state.update { current ->
+            val existing = current.foundDevices.firstOrNull { it.address == found.address }
+            val updatedList = current.foundDevices.filterNot { it.address == found.address } + found
+            if (existing == null || existing.isKnown || existing.name != found.name || kotlin.math.abs(existing.rssi - found.rssi) >= 5) {
+                current.copy(foundDevices = updatedList, error = null)
+            } else {
+                current
+            }
+        }
+        if (autoConnectArmed &&
+            _state.value.connection != ConnectionState.CONNECTED &&
+            _state.value.connection != ConnectionState.CONNECTING
+        ) {
+            autoConnectArmed = false
+            Log.d(TAG, "auto connect to ${found.address}")
+            connectOnMain(found.address, autoReconnect = true, resetAttempts = true)
+        }
+    }
+
+    // ---- 公开 API ----
+
+    fun startScan(forceScan: Boolean = false) = runOnMain {
+        startScanOnMain(forceScan)
+    }
+
+    fun stopScan() = runOnMain {
+        stopScanInternal(updateToIdle = true)
+    }
+
+    fun connect(address: String, autoReconnect: Boolean = true) = runOnMain {
+        connectOnMain(address, autoReconnect, resetAttempts = true)
+    }
+
+    fun reconnectLastOrScan() = runOnMain {
+        val known = lastKnownAddress
+        if (known != null) {
+            connectOnMain(known, autoReconnect = true, resetAttempts = true)
+        } else {
+            startScanOnMain(forceScan = true)
+        }
+    }
+
+    fun disconnect() = runOnMain {
+        disconnectOnMain()
+    }
+
+    fun requestConfig() = runOnMain {
+        requestConfigOnMain()
+    }
+
+    fun setMode(mode: CoolerMode) = runOnMain {
+        if (_state.value.connection != ConnectionState.CONNECTED) return@runOnMain
+        enqueueWrite(
+            CoolerProtocol.encodeSetConfig(
+                listOf(CoolerProtocol.Tlv(CoolerProtocol.ATTR_MODE, CoolerProtocol.modeValue(mode.value))),
+                nextSeq(),
+            ),
+        )
+        _state.update { it.copy(mode = mode, error = null) }
+    }
+
+    fun setLight(mode: LightMode, color: LightColor) = runOnMain {
+        if (_state.value.connection != ConnectionState.CONNECTED) return@runOnMain
+        enqueueWrite(
+            CoolerProtocol.encodeSetConfig(
+                listOf(CoolerProtocol.Tlv(CoolerProtocol.ATTR_LIGHT, CoolerProtocol.lightValue(mode.value, color.value))),
+                nextSeq(),
+            ),
+        )
+        _state.update { it.copy(lightMode = mode, lightColor = color, error = null) }
+    }
+
+    /** seconds = null 表示取消定时 */
+    fun setTimer(seconds: Int?) = runOnMain {
+        if (_state.value.connection != ConnectionState.CONNECTED) return@runOnMain
+        enqueueWrite(
+            CoolerProtocol.encodeSetConfig(
+                listOf(CoolerProtocol.Tlv(CoolerProtocol.ATTR_TIMER, CoolerProtocol.timerValue(seconds))),
+                nextSeq(),
+            ),
+        )
+        _state.update {
+            it.copy(
+                timerSeconds = seconds,
+                timerUpdatedAtMs = SystemClock.elapsedRealtime(),
+                timerTotalSeconds = seconds,
+                error = null,
             )
         }
     }
 
-    /** 连上后定期拉一次配置：温度靠上报，但倒计时只有轮询才会走 */
-    private val pollRunnable = object : Runnable {
-        override fun run() {
-            if (_state.value.connection == ConnectionState.CONNECTED) {
-                requestConfig()
-                handler.postDelayed(this, 8000)
-            }
-        }
+    fun clearError() = runOnMain {
+        _state.update { it.copy(error = null) }
     }
 
-    // ---- 扫描 ----
+    // ---- 扫描实现（主线程） ----
 
     @SuppressLint("MissingPermission")
-    fun startScan() {
-        val a = adapter ?: return
-        if (!hasPermission()) {
-            _state.value = _state.value.copy(
-                connection = ConnectionState.FAILED,
-                error = "缺少蓝牙权限，请在系统设置里允许",
-            )
+    private fun startScanOnMain(forceScan: Boolean) {
+        val a = adapter
+        if (a == null) {
+            _state.update { it.copy(connection = ConnectionState.FAILED, error = "当前设备不支持蓝牙") }
+            return
+        }
+        if (!hasScanPermission()) {
+            _state.update {
+                it.copy(
+                    connection = ConnectionState.FAILED,
+                    error = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        "缺少附近的设备权限，请在权限页或系统设置中允许"
+                    } else {
+                        "缺少位置权限（Android 10–11 蓝牙扫描必需），请授予后重试"
+                    },
+                )
+            }
             return
         }
         if (!a.isEnabled) {
-            _state.value = _state.value.copy(
-                connection = ConnectionState.FAILED,
-                error = "蓝牙未开启",
-            )
+            _state.update { it.copy(connection = ConnectionState.FAILED, error = "蓝牙未开启，请先打开系统蓝牙") }
             return
         }
-        stopScanInternal()
+
+        mainHandler.removeCallbacks(reconnectRunnable)
+        stopScanInternal(updateToIdle = false)
+        scanAlreadyStartedRetries = 0
 
         val seeds = loadKnownDevices()
-        Log.d(TAG, "startScan seeds=${seeds.size}")
-        _state.value = _state.value.copy(
-            connection = ConnectionState.SCANNING,
-            foundDevices = seeds,
-            error = null,
-        )
-        if (seeds.isNotEmpty()) {
-            // 已配对/上次连过的背夹不用等广播，直接连
+        Log.d(TAG, "startScan force=$forceScan seeds=${seeds.size}")
+        _state.update {
+            it.copy(
+                connection = ConnectionState.SCANNING,
+                foundDevices = seeds,
+                error = null,
+            )
+        }
+
+        // 非强制扫描且存在已配对/上次连接设备时，尝试快捷直连（若失败会回落至扫描）
+        if (!forceScan && seeds.isNotEmpty()) {
             Log.d(TAG, "auto connect to known ${seeds.first().address}")
-            connect(seeds.first().address)
+            connectOnMain(seeds.first().address, autoReconnect = true, resetAttempts = true, fallbackToScanOnFail = true)
             return
         }
-        autoConnectArmed = true
+
+        autoConnectArmed = !forceScan
         fallbackScheduled = false
         startScanInternal(
             listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(CoolerProtocol.SERVICE_UUID)).build()),
         )
-        // 有些固件广播里不带服务 UUID，4 秒后仍没结果就换成无过滤扫描
-        handler.postDelayed({
-            if (scanning && _state.value.foundDevices.isEmpty() && !fallbackScheduled) {
-                fallbackScheduled = true
-                stopScanInternal()
-                _state.value = _state.value.copy(connection = ConnectionState.SCANNING)
-                startScanInternal(null)
-                handler.postDelayed({ if (scanning) stopScan() }, 11000)
-            }
-        }, 4000)
-        handler.postDelayed({ if (scanning) stopScan() }, 15000)
+        mainHandler.postDelayed(scanFallbackRunnable, 4000L)
+        mainHandler.postDelayed(scanTimeoutRunnable, 15000L)
     }
 
     @SuppressLint("MissingPermission")
     private fun startScanInternal(filters: List<ScanFilter>?) {
         if (scanning) return
         try {
-            adapter?.bluetoothLeScanner?.startScan(filters, scanSettings, scanCallback)
+            val scanner = adapter?.bluetoothLeScanner
+            if (scanner == null) {
+                _state.update { it.copy(connection = ConnectionState.FAILED, error = "蓝牙扫描器不可用，请确认蓝牙已开启") }
+                return
+            }
+            scanner.startScan(filters, scanSettings, scanCallback)
             scanning = true
+        } catch (e: SecurityException) {
+            _state.update { it.copy(connection = ConnectionState.FAILED, error = "蓝牙扫描权限被拒绝") }
         } catch (e: Exception) {
-            _state.value = _state.value.copy(
-                connection = ConnectionState.FAILED,
-                error = "无法开始扫描：${e.message}",
-            )
+            _state.update { it.copy(connection = ConnectionState.FAILED, error = "无法开始扫描：${e.message}") }
         }
     }
 
-    @SuppressLint("MissingPermission")
-    fun stopScan() {
-        stopScanInternal()
-        if (_state.value.connection == ConnectionState.SCANNING ||
-            _state.value.connection == ConnectionState.FAILED
+    private fun stopScanInternal(updateToIdle: Boolean) {
+        mainHandler.removeCallbacks(scanFallbackRunnable)
+        mainHandler.removeCallbacks(scanTimeoutRunnable)
+        mainHandler.removeCallbacks(scanRetryRunnable)
+        stopBleScannerOnly()
+        if (updateToIdle && (_state.value.connection == ConnectionState.SCANNING ||
+                _state.value.connection == ConnectionState.FAILED)
         ) {
-            _state.value = _state.value.copy(connection = ConnectionState.IDLE)
+            _state.update { it.copy(connection = ConnectionState.IDLE) }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun stopScanInternal() {
-        handler.removeCallbacksAndMessages(null)
+    private fun stopBleScannerOnly() {
         if (!scanning) return
         scanning = false
-        try {
-            adapter?.bluetoothLeScanner?.stopScan(scanCallback)
-        } catch (_: Exception) {
+        runCatching {
+            if (hasScanPermission()) {
+                adapter?.bluetoothLeScanner?.stopScan(scanCallback)
+            }
         }
     }
 
@@ -223,151 +398,272 @@ class CoolerBleClient(private val context: Context) {
         else -> "扫描失败（错误码 $code）"
     }
 
-    // ---- 连接 ----
+    // ---- 连接实现（主线程） ----
+
+    private var fallbackToScanAfterQuickConnect = false
 
     @SuppressLint("MissingPermission")
-    fun connect(address: String, autoReconnect: Boolean = true) {
-        val a = adapter ?: return
-        if (!hasPermission()) {
-            _state.value = _state.value.copy(
-                connection = ConnectionState.FAILED,
-                error = "缺少蓝牙权限，请在系统设置里允许",
-            )
+    private fun connectOnMain(
+        address: String,
+        autoReconnect: Boolean,
+        resetAttempts: Boolean,
+        fallbackToScanOnFail: Boolean = false,
+    ) {
+        val a = adapter
+        if (a == null) {
+            _state.update { it.copy(connection = ConnectionState.FAILED, error = "当前设备不支持蓝牙") }
             return
         }
+        if (!hasConnectPermission()) {
+            _state.update { it.copy(connection = ConnectionState.FAILED, error = "缺少蓝牙连接权限，请在系统设置中允许") }
+            return
+        }
+        if (!a.isEnabled) {
+            _state.update { it.copy(connection = ConnectionState.FAILED, error = "蓝牙未开启") }
+            return
+        }
+
         wantConnection = autoReconnect
+        fallbackToScanAfterQuickConnect = fallbackToScanOnFail
+        if (resetAttempts) {
+            reconnectAttempts = 0
+            discoveryRetries = 0
+        }
         lastAddress = address
         prefs.edit().putString(KEY_LAST_ADDRESS, address).apply()
-        stopScanInternal()
-        closeGatt()
-        _state.value = _state.value.copy(
-            connection = ConnectionState.CONNECTING,
-            address = address,
-            error = null,
-        )
+
+        mainHandler.removeCallbacks(reconnectRunnable)
+        stopScanInternal(updateToIdle = false)
+        closeGattInternal()
+
+        _state.update {
+            it.copy(
+                connection = ConnectionState.CONNECTING,
+                address = address,
+                error = null,
+            )
+        }
+
         val device: BluetoothDevice = try {
             a.getRemoteDevice(address)
-        } catch (e: Exception) {
-            _state.value = _state.value.copy(
-                connection = ConnectionState.FAILED,
-                error = "地址无效：$address",
-            )
+        } catch (_: IllegalArgumentException) {
+            _state.update { it.copy(connection = ConnectionState.FAILED, error = "蓝牙地址无效：$address") }
             return
         }
-        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+
+        try {
+            gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } catch (e: SecurityException) {
+            _state.update { it.copy(connection = ConnectionState.FAILED, error = "蓝牙连接权限被拒绝") }
+        } catch (e: Exception) {
+            _state.update { it.copy(connection = ConnectionState.FAILED, error = "连接失败：${e.message}") }
+        }
     }
 
     @SuppressLint("MissingPermission")
-    fun disconnect() {
+    private fun disconnectOnMain() {
         wantConnection = false
         autoConnectArmed = false
-        handler.removeCallbacks(pollRunnable)
-        handler.removeCallbacksAndMessages(null)
-        if (hasPermission()) {
-            gatt?.disconnect()
+        fallbackToScanAfterQuickConnect = false
+        reconnectAttempts = 0
+        discoveryRetries = 0
+        mainHandler.removeCallbacks(reconnectRunnable)
+        stopScanInternal(updateToIdle = false)
+        val current = gatt
+        closeGattInternal()
+        if (current != null && hasConnectPermission()) {
+            runCatching { current.disconnect() }
         }
-        closeGatt()
-        _state.value = _state.value.copy(
-            connection = ConnectionState.IDLE,
-            temperature = null,
-            mode = null,
-            lightMode = null,
-            lightColor = null,
-            timerSeconds = null,
-        )
+        _state.update {
+            it.copy(
+                connection = ConnectionState.IDLE,
+                temperature = null,
+                mode = null,
+                lightMode = null,
+                lightColor = null,
+                timerSeconds = null,
+                timerTotalSeconds = null,
+                timerUpdatedAtMs = 0L,
+                error = null,
+            )
+        }
     }
 
-    private fun scheduleReconnect() {
-        val address = lastAddress ?: return
+    private fun scheduleReconnectOrFail(status: Int) {
+        val address = lastAddress
+        if (address == null) {
+            _state.update { it.copy(connection = ConnectionState.IDLE) }
+            return
+        }
+        // 如果是快速直连上次设备且首次即失败，自动转入蓝牙扫描，避免旧地址锁死扫描入口
+        if (fallbackToScanAfterQuickConnect && reconnectAttempts == 0) {
+            fallbackToScanAfterQuickConnect = false
+            wantConnection = false
+            Log.d(TAG, "quick connect failed (status=$status), falling back to BLE scan")
+            startScanOnMain(forceScan = true)
+            return
+        }
+        if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+            wantConnection = false
+            _state.update {
+                it.copy(
+                    connection = ConnectionState.FAILED,
+                    temperature = null,
+                    mode = null,
+                    lightMode = null,
+                    lightColor = null,
+                    timerSeconds = null,
+                    timerTotalSeconds = null,
+                    error = "连接超时，请确认背夹已通电并靠近手机（状态 $status）",
+                )
+            }
+            return
+        }
         reconnectAttempts++
-        _state.value = _state.value.copy(connection = ConnectionState.RECONNECTING)
-        val delay = (1500L * reconnectAttempts).coerceAtMost(15000L)
-        handler.postDelayed({
-            if (wantConnection) connect(address)
-        }, delay)
+        _state.update {
+            it.copy(
+                connection = ConnectionState.RECONNECTING,
+                temperature = null,
+            )
+        }
+        val delay = (1500L * reconnectAttempts).coerceAtMost(10000L)
+        mainHandler.removeCallbacks(reconnectRunnable)
+        mainHandler.postDelayed(reconnectRunnable, delay)
     }
 
     @SuppressLint("MissingPermission")
-    private fun closeGatt() {
-        try {
-            gatt?.close()
-        } catch (_: Exception) {
-        }
+    private fun closeGattInternal() {
+        mainHandler.removeCallbacks(pollRunnable)
+        mainHandler.removeCallbacks(notifyReadyFallbackRunnable)
+        mainHandler.removeCallbacks(writeWatchdogRunnable)
+        notificationsReady = false
+        writeInFlight = false
+        writeQueue.clear()
+        writeChar = null
+        notifyChar = null
+        val g = gatt
         gatt = null
+        if (g != null) {
+            runCatching { g.close() }
+        }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
 
+        @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            when (newState) {
-                BluetoothProfile.STATE_CONNECTED -> {
-                    Log.d(TAG, "connected ${g.device.address}")
-                    prefs.edit()
-                        .putString(KEY_LAST_ADDRESS, g.device.address)
-                        .putString(KEY_LAST_NAME, g.device.name)
-                        .apply()
-                    reconnectAttempts = 0
-                    _state.value = _state.value.copy(
-                        connection = ConnectionState.CONNECTING,
-                        deviceName = g.device.name ?: _state.value.deviceName,
-                        address = g.device.address,
-                        error = null,
-                    )
-                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-                    g.discoverServices()
+            val remoteAddress = g.device.address
+            val remoteName = runCatching { g.device.name }.getOrNull()
+            runOnMain {
+                if (g !== gatt) {
+                    Log.d(TAG, "ignoring stale onConnectionStateChange status=$status newState=$newState")
+                    runCatching { g.close() }
+                    return@runOnMain
                 }
+                when (newState) {
+                    BluetoothProfile.STATE_CONNECTED -> {
+                        if (status != BluetoothGatt.GATT_SUCCESS) {
+                            Log.w(TAG, "connected with non-zero status=$status, closing")
+                            closeGattInternal()
+                            if (wantConnection) scheduleReconnectOrFail(status)
+                            else _state.update { it.copy(connection = ConnectionState.FAILED, error = "连接异常（状态 $status）") }
+                            return@runOnMain
+                        }
+                        Log.d(TAG, "connected $remoteAddress")
+                        fallbackToScanAfterQuickConnect = false
+                        reconnectAttempts = 0
+                        prefs.edit()
+                            .putString(KEY_LAST_ADDRESS, remoteAddress)
+                            .apply {
+                                if (!remoteName.isNullOrBlank()) putString(KEY_LAST_NAME, remoteName)
+                            }
+                            .apply()
+                        _state.update {
+                            it.copy(
+                                connection = ConnectionState.CONNECTING,
+                                deviceName = remoteName?.takeIf { n -> n.isNotBlank() } ?: it.deviceName ?: "小米冰封散热背夹",
+                                address = remoteAddress,
+                                error = null,
+                            )
+                        }
+                        runCatching {
+                            if (hasConnectPermission()) {
+                                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                                g.discoverServices()
+                            } else {
+                                closeGattInternal()
+                                _state.update { it.copy(connection = ConnectionState.FAILED, error = "缺少蓝牙连接权限") }
+                            }
+                        }.onFailure { err ->
+                            Log.e(TAG, "discoverServices failed", err)
+                            closeGattInternal()
+                            _state.update { it.copy(connection = ConnectionState.FAILED, error = "服务发现启动失败") }
+                        }
+                    }
 
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    Log.d(TAG, "disconnected status=$status")
-                    handler.removeCallbacks(pollRunnable)
-                    writeChar = null
-                    notifyChar = null
-                    closeGatt()
-                    if (wantConnection) {
-                        scheduleReconnect()
-                    } else {
-                        _state.value = _state.value.copy(
-                            connection = ConnectionState.IDLE,
-                            temperature = null,
-                        )
+                    BluetoothProfile.STATE_DISCONNECTED -> {
+                        Log.d(TAG, "disconnected status=$status want=$wantConnection")
+                        closeGattInternal()
+                        if (wantConnection) {
+                            scheduleReconnectOrFail(status)
+                        } else {
+                            _state.update {
+                                it.copy(
+                                    connection = ConnectionState.IDLE,
+                                    temperature = null,
+                                    mode = null,
+                                    lightMode = null,
+                                    lightColor = null,
+                                    timerSeconds = null,
+                                    timerTotalSeconds = null,
+                                    timerUpdatedAtMs = 0L,
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
 
+        @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                _state.value = _state.value.copy(
-                    connection = ConnectionState.FAILED,
-                    error = "服务发现失败：$status",
-                )
-                return
+            runOnMain {
+                if (g !== gatt) {
+                    runCatching { g.close() }
+                    return@runOnMain
+                }
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    handleDiscoveryFailure(g, "服务发现失败（状态 $status）", retryable = true)
+                    return@runOnMain
+                }
+                val service = g.getService(CoolerProtocol.SERVICE_UUID)
+                if (service == null) {
+                    // 协议文档记录：上次连接刚释放时偶发服务表为空，短重试 1~2 次可恢复
+                    handleDiscoveryFailure(g, "设备没有背夹服务，可能不是小米冰封散热背夹", retryable = true)
+                    return@runOnMain
+                }
+                val wc = service.getCharacteristic(CoolerProtocol.WRITE_UUID)
+                val nc = service.getCharacteristic(CoolerProtocol.NOTIFY_UUID)
+                if (wc == null || nc == null) {
+                    handleDiscoveryFailure(g, "设备缺少读写特征（AF07 / AF08）", retryable = true)
+                    return@runOnMain
+                }
+                discoveryRetries = 0
+                writeChar = wc
+                notifyChar = nc
+                _state.update { it.copy(connection = ConnectionState.CONNECTED, error = null) }
+                enableNotifications(g, nc)
             }
-            Log.d(TAG, "services discovered, uuids=${g.services.map { it.uuid }}")
-            val service = g.getService(CoolerProtocol.SERVICE_UUID)
-            if (service == null) {
-                _state.value = _state.value.copy(
-                    connection = ConnectionState.FAILED,
-                    error = "设备没有背夹服务，可能不是小米冰封散热背夹",
-                )
-                return
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            runOnMain {
+                if (g !== gatt) return@runOnMain
+                if (descriptor.uuid == CoolerProtocol.CCCD_UUID) {
+                    Log.d(TAG, "onDescriptorWrite status=$status")
+                    onNotificationsReady()
+                }
             }
-            writeChar = service.getCharacteristic(CoolerProtocol.WRITE_UUID)
-            notifyChar = service.getCharacteristic(CoolerProtocol.NOTIFY_UUID)
-            Log.d(TAG, "chars in AF00 = ${service.characteristics.map { it.uuid.toString().substring(4, 8) }} write=${writeChar != null} notify=${notifyChar != null}")
-            if (writeChar == null || notifyChar == null) {
-                _state.value = _state.value.copy(
-                    connection = ConnectionState.FAILED,
-                    error = "设备缺少读写特征",
-                )
-                return
-            }
-            enableNotifications(g, notifyChar!!)
-            _state.value = _state.value.copy(connection = ConnectionState.CONNECTED, error = null)
-            // 刚连上时立刻写会偶发 201（忙），稍等一下再读
-            handler.postDelayed({ requestConfig() }, 400)
-            handler.removeCallbacks(pollRunnable)
-            handler.postDelayed(pollRunnable, 3000)
         }
 
         override fun onCharacteristicChanged(
@@ -375,14 +671,21 @@ class CoolerBleClient(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            handleIncoming(value)
+            val copy = value.copyOf()
+            runOnMain {
+                if (g !== gatt) return@runOnMain
+                handleIncoming(copy)
+            }
         }
 
         @Deprecated("API < 33")
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             @Suppress("DEPRECATION")
-            val value = characteristic.value ?: return
-            handleIncoming(value)
+            val copy = characteristic.value?.copyOf() ?: return
+            runOnMain {
+                if (g !== gatt) return@runOnMain
+                handleIncoming(copy)
+            }
         }
 
         override fun onCharacteristicWrite(
@@ -390,62 +693,126 @@ class CoolerBleClient(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                _state.value = _state.value.copy(error = "写入失败：$status")
+            runOnMain {
+                if (g !== gatt) return@runOnMain
+                mainHandler.removeCallbacks(writeWatchdogRunnable)
+                writeInFlight = false
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    Log.w(TAG, "onCharacteristicWrite failed status=$status")
+                    _state.update { it.copy(error = "指令写入失败（状态 $status）") }
+                }
+                drainWriteQueue()
             }
         }
     }
 
-    // ---- 通知 ----
+    @SuppressLint("MissingPermission")
+    private fun handleDiscoveryFailure(g: BluetoothGatt, message: String, retryable: Boolean) {
+        if (retryable && discoveryRetries < MAX_DISCOVERY_RETRIES && hasConnectPermission()) {
+            discoveryRetries++
+            Log.w(TAG, "discovery retry #$discoveryRetries: $message")
+            mainHandler.postDelayed({
+                if (g === gatt && hasConnectPermission()) {
+                    runCatching { g.discoverServices() }
+                }
+            }, 450L)
+            return
+        }
+        Log.w(TAG, "discovery failed permanently: $message")
+        wantConnection = false
+        runCatching { if (hasConnectPermission()) g.disconnect() }
+        closeGattInternal()
+        _state.update { it.copy(connection = ConnectionState.FAILED, error = message) }
+    }
+
+    // ---- 通知与串行写队列（主线程） ----
 
     @SuppressLint("MissingPermission")
     private fun enableNotifications(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-        g.setCharacteristicNotification(characteristic, true)
+        if (!hasConnectPermission()) return
+        notificationsReady = false
+        runCatching { g.setCharacteristicNotification(characteristic, true) }
         val descriptor = characteristic.getDescriptor(CoolerProtocol.CCCD_UUID)
-        Log.d(TAG, "enableNotify descriptor=${descriptor != null}")
-        if (descriptor == null) return
-        val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-        val status = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeDescriptor(descriptor, value)
-        } else {
-            @Suppress("DEPRECATION")
-            descriptor.value = value
-            @Suppress("DEPRECATION")
-            g.writeDescriptor(descriptor)
-            if (descriptor.value != null) 0 else -1
+        if (descriptor == null) {
+            onNotificationsReady()
+            return
         }
-        Log.d(TAG, "enableNotify write=$status")
+        val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        val written = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                descriptor.value = value
+                @Suppress("DEPRECATION")
+                g.writeDescriptor(descriptor)
+            }
+        }.getOrDefault(false)
+        Log.d(TAG, "enableNotify initiated=$written")
+        mainHandler.removeCallbacks(notifyReadyFallbackRunnable)
+        mainHandler.postDelayed(notifyReadyFallbackRunnable, if (written) 900L else 250L)
+    }
+
+    private fun onNotificationsReady() {
+        mainHandler.removeCallbacks(notifyReadyFallbackRunnable)
+        if (notificationsReady) return
+        notificationsReady = true
+        requestConfigOnMain()
+        mainHandler.removeCallbacks(pollRunnable)
+        mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+        drainWriteQueue()
     }
 
     private fun handleIncoming(raw: ByteArray) {
         Log.d(TAG, "RX ${raw.hex()}")
+        val nowMs = SystemClock.elapsedRealtime()
         for (frame in CoolerProtocol.decodeAll(raw)) {
             if (frame.isCommand) continue
+            if (frame.status != 0 && (frame.op == CoolerProtocol.OP_GET_CONFIG || frame.op == CoolerProtocol.OP_SET_CONFIG)) {
+                Log.w(TAG, "device returned error status=${frame.status} for op=${frame.op}")
+                continue
+            }
             Log.d(TAG, "frame op=${frame.op} seq=${frame.seq} tlvs=${frame.tlvs.map { it.type }}")
-            var s = _state.value
-            frame.tlv(CoolerProtocol.ATTR_TEMP)?.let {
-                s = s.copy(temperature = CoolerProtocol.tempOf(it))
+            _state.update { current ->
+                var s = current
+                frame.tlv(CoolerProtocol.ATTR_TEMP)?.let {
+                    s = s.copy(temperature = CoolerProtocol.tempOf(it))
+                }
+                frame.tlv(CoolerProtocol.ATTR_MODE)?.let {
+                    CoolerMode.from(CoolerProtocol.modeOf(it))?.let { parsed ->
+                        s = s.copy(mode = parsed)
+                    }
+                }
+                frame.tlv(CoolerProtocol.ATTR_TIMER)?.let {
+                    val remaining = CoolerProtocol.timerOf(it)
+                    val prevTotal = s.timerTotalSeconds
+                    val total = when {
+                        remaining == null -> null
+                        prevTotal == null || remaining > prevTotal -> remaining
+                        else -> prevTotal
+                    }
+                    s = s.copy(
+                        timerSeconds = remaining,
+                        timerUpdatedAtMs = nowMs,
+                        timerTotalSeconds = total,
+                    )
+                }
+                frame.tlv(CoolerProtocol.ATTR_LIGHT)?.let {
+                    val lm = LightMode.from(CoolerProtocol.lightModeOf(it))
+                    val lc = LightColor.from(CoolerProtocol.lightColorOf(it))
+                    s = s.copy(
+                        lightMode = lm ?: s.lightMode,
+                        lightColor = lc ?: s.lightColor,
+                    )
+                }
+                s
             }
-            frame.tlv(CoolerProtocol.ATTR_MODE)?.let {
-                s = s.copy(mode = CoolerMode.from(CoolerProtocol.modeOf(it)))
-            }
-            frame.tlv(CoolerProtocol.ATTR_TIMER)?.let {
-                s = s.copy(timerSeconds = CoolerProtocol.timerOf(it))
-            }
-            frame.tlv(CoolerProtocol.ATTR_LIGHT)?.let {
-                s = s.copy(
-                    lightMode = LightMode.from(CoolerProtocol.lightModeOf(it)),
-                    lightColor = LightColor.from(CoolerProtocol.lightColorOf(it)),
-                )
-            }
-            _state.value = s
         }
     }
 
-    // ---- 控制 ----
-
-    fun requestConfig() {
-        send(
+    private fun requestConfigOnMain() {
+        if (_state.value.connection != ConnectionState.CONNECTED) return
+        enqueueWrite(
             CoolerProtocol.encodeGetConfig(
                 listOf(
                     CoolerProtocol.ATTR_TEMP,
@@ -458,55 +825,49 @@ class CoolerBleClient(private val context: Context) {
         )
     }
 
-    fun setMode(mode: CoolerMode) {
-        if (_state.value.connection != ConnectionState.CONNECTED) return
-        send(
-            CoolerProtocol.encodeSetConfig(
-                listOf(CoolerProtocol.Tlv(CoolerProtocol.ATTR_MODE, CoolerProtocol.modeValue(mode.value))),
-                nextSeq(),
-            ),
-        )
-        _state.value = _state.value.copy(mode = mode)
-    }
-
-    fun setLight(mode: LightMode, color: LightColor) {
-        if (_state.value.connection != ConnectionState.CONNECTED) return
-        send(
-            CoolerProtocol.encodeSetConfig(
-                listOf(CoolerProtocol.Tlv(CoolerProtocol.ATTR_LIGHT, CoolerProtocol.lightValue(mode.value, color.value))),
-                nextSeq(),
-            ),
-        )
-        _state.value = _state.value.copy(lightMode = mode, lightColor = color)
-    }
-
-    /** seconds = null 表示取消定时 */
-    fun setTimer(seconds: Int?) {
-        if (_state.value.connection != ConnectionState.CONNECTED) return
-        send(
-            CoolerProtocol.encodeSetConfig(
-                listOf(CoolerProtocol.Tlv(CoolerProtocol.ATTR_TIMER, CoolerProtocol.timerValue(seconds))),
-                nextSeq(),
-            ),
-        )
-        _state.value = _state.value.copy(timerSeconds = seconds)
+    private fun enqueueWrite(frame: ByteArray) {
+        if (writeQueue.size >= MAX_QUEUE_SIZE) {
+            writeQueue.pollFirst()
+        }
+        writeQueue.addLast(PendingWrite(frame))
+        drainWriteQueue()
     }
 
     @SuppressLint("MissingPermission")
-    private fun send(frame: ByteArray) {
+    private fun drainWriteQueue() {
+        if (writeInFlight || !notificationsReady) return
         val g = gatt ?: return
         val c = writeChar ?: return
-        val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeCharacteristic(c, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+        if (!hasConnectPermission()) return
+        val pending = writeQueue.pollFirst() ?: return
+
+        val status = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeCharacteristic(c, pending.frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+            } else {
+                @Suppress("DEPRECATION")
+                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                @Suppress("DEPRECATION")
+                c.value = pending.frame
+                @Suppress("DEPRECATION")
+                if (g.writeCharacteristic(c)) BluetoothStatusCodes.SUCCESS else BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY
+            }
+        }.getOrElse { BluetoothStatusCodes.ERROR_UNKNOWN }
+
+        Log.d(TAG, "TX ${pending.frame.hex()} status=$status")
+
+        if (status == BluetoothStatusCodes.SUCCESS) {
+            writeInFlight = true
+            mainHandler.removeCallbacks(writeWatchdogRunnable)
+            mainHandler.postDelayed(writeWatchdogRunnable, WRITE_WATCHDOG_MS)
+        } else if (status == BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY && pending.retriesLeft > 0) {
+            pending.retriesLeft--
+            writeQueue.addFirst(pending)
+            mainHandler.postDelayed({ drainWriteQueue() }, 120L)
         } else {
-            @Suppress("DEPRECATION")
-            c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-            @Suppress("DEPRECATION")
-            c.value = frame
-            @Suppress("DEPRECATION")
-            g.writeCharacteristic(c)
+            _state.update { it.copy(error = "指令发送失败（状态 $status）") }
+            drainWriteQueue()
         }
-        Log.d(TAG, "TX ${frame.hex()} result=$ok")
     }
 
     private fun ByteArray.hex(): String = joinToString(" ") { String.format("%02X", it) }
@@ -516,20 +877,31 @@ class CoolerBleClient(private val context: Context) {
         return seq
     }
 
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     /** 已配对 / 上次连接过的背夹：配对后设备可能不再广播，直接从系统里取 */
     @SuppressLint("MissingPermission")
     private fun loadKnownDevices(): List<FoundDevice> {
         val out = ArrayList<FoundDevice>()
-        if (hasPermission()) {
-            adapter?.bondedDevices?.forEach { d ->
-                if (isCoolerName(d.name)) {
-                    out.add(FoundDevice(d.name ?: "小米背夹", d.address, 0))
+        if (hasConnectPermission()) {
+            runCatching {
+                adapter?.bondedDevices?.forEach { d ->
+                    val name = runCatching { d.name }.getOrNull()
+                    if (isCoolerName(name)) {
+                        out.add(FoundDevice(name ?: "小米冰封散热背夹", d.address, 0, isKnown = true))
+                    }
                 }
             }
         }
         val addr = lastKnownAddress
         if (addr != null && out.none { it.address == addr }) {
-            out.add(FoundDevice(lastKnownName ?: "上次连接的背夹", addr, 0))
+            out.add(FoundDevice(lastKnownName ?: "上次连接的背夹", addr, 0, isKnown = true))
         }
         return out
     }
@@ -541,24 +913,37 @@ class CoolerBleClient(private val context: Context) {
             name.contains("MI COOLER", ignoreCase = true)
     }
 
-    private fun hasPermission(): Boolean {
-        val scan = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN)
-        } else {
+    fun hasScanPermission(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
+            PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
             PackageManager.PERMISSION_GRANTED
-        }
-        val connect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
+    } else {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
-        }
-        return scan == PackageManager.PERMISSION_GRANTED && connect == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasConnectPermission(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+    } else {
+        true
     }
 
     companion object {
         private const val TAG = "CoolerBle"
+        private const val PREFS_NAME = "cooler"
         private const val KEY_LAST_ADDRESS = "last_address"
         private const val KEY_LAST_NAME = "last_name"
+
+        private const val POLL_INTERVAL_MS = 8000L
+        private const val FALLBACK_SCAN_DURATION_MS = 11000L
+        private const val WRITE_WATCHDOG_MS = 350L
+        private const val MAX_QUEUE_SIZE = 16
+        private const val MAX_WRITE_RETRIES = 3
+        private const val MAX_RECONNECT_ATTEMPTS = 8
+        private const val MAX_DISCOVERY_RETRIES = 2
+        private const val MAX_SCAN_RETRIES = 3
 
         const val SCAN_FAILED_ALREADY_STARTED = 1
         const val SCAN_FAILED_APPLICATION_REGISTRATION_FAILED = 2

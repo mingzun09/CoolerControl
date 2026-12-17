@@ -102,4 +102,31 @@ class CoolerProtocolTest {
         assertEquals(13, CoolerProtocol.tempOf(frames[0].tlv(CoolerProtocol.ATTR_TEMP)))
         assertEquals(0, CoolerProtocol.modeOf(frames[1].tlv(CoolerProtocol.ATTR_MODE)))
     }
+
+    @Test
+    fun `rejects frame missing 0xEF tail byte`() {
+        val truncated = bytes(0xFE, 0xDC, 0xBA, 0x81, 0xF4, 0x00, 0x05, 0xED, 0x03, 0x00, 0x3F, 0x0D)
+        val wrongTail = bytes(0xFE, 0xDC, 0xBA, 0x81, 0xF4, 0x00, 0x05, 0xED, 0x03, 0x00, 0x3F, 0x0D, 0x00)
+        assertNull(CoolerProtocol.decode(truncated))
+        assertNull(CoolerProtocol.decode(wrongTail))
+    }
+
+    @Test
+    fun `resyncs past false header to decode following valid frame`() {
+        val raw = bytes(
+            0xFE, 0xDC, 0xBA, 0x00, 0xF4, 0x00, 0x00, // invalid len=0 false header
+            0xFE, 0xDC, 0xBA, 0x81, 0xF4, 0x00, 0x05, 0xED, 0x03, 0x00, 0x3F, 0x0B, 0xEF,
+        )
+        val frames = CoolerProtocol.decodeAll(raw)
+        assertEquals(1, frames.size)
+        assertEquals(11, CoolerProtocol.tempOf(frames[0].tlv(CoolerProtocol.ATTR_TEMP)))
+    }
+
+    @Test
+    fun `tlv uses value equality for byte arrays`() {
+        val a = CoolerProtocol.Tlv(CoolerProtocol.ATTR_MODE, byteArrayOf(2))
+        val b = CoolerProtocol.Tlv(CoolerProtocol.ATTR_MODE, byteArrayOf(2))
+        assertEquals(a, b)
+        assertEquals(a.hashCode(), b.hashCode())
+    }
 }
